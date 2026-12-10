@@ -17,7 +17,7 @@ import java.time.Instant
 /**
  * Dual-mode encrypted repository:
  * 1) Offline encrypted local vault (.cifraclave-sync.json stored strictly encrypted in app-private filesDir)
- * 2) Direct Firebase Firestore sync (users/{uid}/vaultConfig/main, vaultItems, passkeys) when google-services.json is configured
+ * 2) Direct Firebase Firestore sync (users/{uid}/vaultConfig/main, vaultItems, prefixTemplates, passkeys)
  */
 class VaultRepository(private val context: Context) {
 
@@ -65,7 +65,20 @@ class VaultRepository(private val context: Context) {
         return if (localBundleFile.exists()) {
             unlockLocalBundle(clean)
         } else {
-            val emptyPayload = DecryptedSyncPayload()
+            val starterTemplates = listOf(
+                PrefixTemplate(
+                    id = "tpl-default-personal",
+                    name = "Personal segura",
+                    prefixText = "CC",
+                    position = "start",
+                    separator = "-",
+                    transform = "upper",
+                    length = 20,
+                    algorithm = "PBKDF2-SHA256",
+                    isDefault = true
+                )
+            )
+            val emptyPayload = DecryptedSyncPayload(prefixTemplates = starterTemplates)
             VaultSessionStore.setUnlockedVault(clean, emptyPayload)
             persistActiveSessionToLocalBundle()
             emptyPayload
@@ -89,7 +102,8 @@ class VaultRepository(private val context: Context) {
             ciphertext = encrypted.ciphertext,
             counts = SyncBundleCounts(
                 accounts = payload.accounts.size,
-                passkeys = payload.passkeys.size
+                passkeys = payload.passkeys.size,
+                prefixTemplates = payload.prefixTemplates.size
             )
         )
         val serialized = json.encodeToString(bundle)
@@ -101,14 +115,19 @@ class VaultRepository(private val context: Context) {
         return BuildConfig.FIREBASE_SYNC_ENABLED && FirebaseApp.getApps(context).isNotEmpty()
     }
 
+    fun currentFirebaseEmail(): String? {
+        if (!isFirebaseConfigured()) return null
+        return runCatching { FirebaseAuth.getInstance().currentUser?.email }.getOrNull()
+    }
+
     /**
-     * Pulls encrypted accounts and Passkeys directly from your CifraClave Firestore database
+     * Pulls encrypted accounts, prefixTemplates, and Passkeys directly from CifraClave Firestore
      * when google-services.json is configured and user is authenticated with Firebase Auth.
      */
     suspend fun syncFromFirebase(masterPassphrase: String): DecryptedSyncPayload = withContext(Dispatchers.IO) {
         check(isFirebaseConfigured()) { "Agrega app/google-services.json para activar la sincronización con Firebase." }
         val user = FirebaseAuth.getInstance().currentUser
-            ?: throw IllegalStateException("Inicia sesión con tu cuenta de Google en Firebase.")
+            ?: throw IllegalStateException("Inicia sesión en Firebase Auth para sincronizar.")
 
         val db = if (BuildConfig.FIRESTORE_DATABASE_ID.isNotBlank() && BuildConfig.FIRESTORE_DATABASE_ID != "(default)") {
             FirebaseFirestore.getInstance(FirebaseApp.getInstance(), BuildConfig.FIRESTORE_DATABASE_ID)
@@ -146,9 +165,28 @@ class VaultRepository(private val context: Context) {
                 hashAlgorithm = doc.getString("hashAlgorithm") ?: "PBKDF2-SHA256",
                 prefixLabel = doc.getString("prefixLabel") ?: "Nube",
                 notes = notes,
-                isFavorite = doc.getBoolean("isFavorite") ?: false
+                isFavorite = doc.getBoolean("isFavorite") ?: false,
+                passwordHash = doc.getString("passwordHash") ?: "",
+                hashSalt = doc.getString("hashSalt") ?: ""
             )
         }
+
+        val tplSnap = runCatching {
+            db.collection("users").document(user.uid).collection("prefixTemplates").get().await()
+        }.getOrNull()
+        val templates = tplSnap?.documents?.mapNotNull { doc ->
+            PrefixTemplate(
+                id = doc.id,
+                name = doc.getString("name") ?: return@mapNotNull null,
+                prefixText = doc.getString("prefixText") ?: "",
+                position = doc.getString("position") ?: "start",
+                separator = doc.getString("separator") ?: "-",
+                transform = doc.getString("transform") ?: "exact",
+                length = (doc.getLong("length") ?: 20L).toInt(),
+                algorithm = doc.getString("algorithm") ?: "PBKDF2-SHA256",
+                isDefault = doc.getBoolean("isDefault") ?: false
+            )
+        } ?: VaultSessionStore.prefixTemplates.value
 
         val pkSnap = db.collection("users").document(user.uid).collection("passkeys").get().await()
         val passkeys = pkSnap.documents.mapNotNull { doc ->
@@ -174,7 +212,11 @@ class VaultRepository(private val context: Context) {
             )
         }
 
-        val payload = DecryptedSyncPayload(accounts = accounts, passkeys = passkeys)
+        val payload = DecryptedSyncPayload(
+            accounts = accounts,
+            passkeys = passkeys,
+            prefixTemplates = templates
+        )
         VaultSessionStore.setUnlockedVault(effectivePass, payload)
         persistActiveSessionToLocalBundle()
         payload

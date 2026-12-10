@@ -14,29 +14,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -50,7 +43,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,23 +51,31 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.cifraclave.android.crypto.PasskeyCrypto
+import com.cifraclave.android.crypto.PasswordGeneratorEngine
 import com.cifraclave.android.data.AccountRecord
 import com.cifraclave.android.data.DomainMatcher
-import com.cifraclave.android.data.PasskeyRecord
+import com.cifraclave.android.data.GoogleCsvImporter
+import com.cifraclave.android.data.PrefixTemplate
 import com.cifraclave.android.data.VaultRepository
 import com.cifraclave.android.data.VaultSessionStore
+import com.cifraclave.android.ui.AccountEditorDialog
+import com.cifraclave.android.ui.AddPasskeyDialog
+import com.cifraclave.android.ui.AuditScreen
+import com.cifraclave.android.ui.GeneratorScreen
+import com.cifraclave.android.ui.PasskeysScreen
+import com.cifraclave.android.ui.SyncSettingsSheet
+import com.cifraclave.android.ui.TemplateEditorDialog
+import com.cifraclave.android.ui.TemplatesScreen
+import com.cifraclave.android.ui.VaultScreen
+import com.cifraclave.android.ui.theme.CifraClaveTheme
+import com.cifraclave.android.ui.theme.ThemeMode
 import kotlinx.coroutines.launch
-import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,14 +87,13 @@ class MainActivity : ComponentActivity() {
         )
         val repository = VaultRepository(applicationContext)
         setContent {
-            val colors = lightColorScheme(
-                primary = Color(0xFF2563EB),
-                onPrimary = Color.White,
-                background = Color(0xFFF7F8FA),
-                surface = Color.White
-            )
-            MaterialTheme(colorScheme = colors) {
-                CifraClaveNativeApp(repository = repository)
+            var themeMode by remember { mutableStateOf(ThemeMode.SYSTEM) }
+            CifraClaveTheme(themeMode = themeMode) {
+                CifraClaveNativeApp(
+                    repository = repository,
+                    themeMode = themeMode,
+                    onThemeModeChange = { themeMode = it }
+                )
             }
         }
     }
@@ -102,23 +101,50 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CifraClaveNativeApp(repository: VaultRepository) {
+fun CifraClaveNativeApp(
+    repository: VaultRepository,
+    themeMode: ThemeMode,
+    onThemeModeChange: (ThemeMode) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val isUnlocked by VaultSessionStore.unlocked.collectAsState()
     val accounts by VaultSessionStore.accounts.collectAsState()
     val passkeys by VaultSessionStore.passkeys.collectAsState()
+    val templates by VaultSessionStore.prefixTemplates.collectAsState()
 
     var hasBundle by remember { mutableStateOf(repository.hasLocalEncryptedBundle()) }
     var passphrase by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
-    var searchQuery by remember { mutableStateOf("") }
-    var showAddAccountDialog by remember { mutableStateOf(false) }
-    var showAddPasskeyDialog by remember { mutableStateOf(false) }
 
-    val importLauncher = rememberLauncherForActivityResult(
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showAccountEditor by remember { mutableStateOf(false) }
+    var editingAccount by remember { mutableStateOf<AccountRecord?>(null) }
+    var prefillPassword by remember { mutableStateOf("") }
+    var prefillDomain by remember { mutableStateOf("") }
+    var prefillAlgorithm by remember { mutableStateOf("PBKDF2-SHA256") }
+
+    var showAddPasskeyDialog by remember { mutableStateOf(false) }
+    var showTemplateEditor by remember { mutableStateOf(false) }
+    var editingTemplate by remember { mutableStateOf<PrefixTemplate?>(null) }
+    var appliedTemplateForGenerator by remember { mutableStateOf<PrefixTemplate?>(null) }
+
+    fun persistSafely(successToast: String? = null) {
+        scope.launch {
+            runCatching {
+                repository.persistActiveSessionToLocalBundle()
+                if (successToast != null) {
+                    Toast.makeText(context, successToast, Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                Toast.makeText(context, it.message ?: "Error al guardar cifrado.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importSyncLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -136,11 +162,12 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
                 ).show()
             }.onFailure {
                 errorMsg = it.message ?: "Archivo inválido."
+                Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    val exportLauncher = rememberLauncherForActivityResult(
+    val exportSyncLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -148,9 +175,33 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
             runCatching {
                 val serialized = repository.persistActiveSessionToLocalBundle()
                 context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(serialized) }
-                Toast.makeText(context, "Bóveda cifrada exportada para sincronizar con PC.", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Bóveda cifrada exportada para sincronizar con Web/PC.", Toast.LENGTH_LONG).show()
             }.onFailure {
-                errorMsg = it.message ?: "Error al exportar."
+                Toast.makeText(context, it.message ?: "Error al exportar.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("No se pudo leer el CSV.")
+                val summary = GoogleCsvImporter.parseGooglePasswordsCsv(raw, VaultSessionStore.accounts.value)
+                summary.imported.forEach { VaultSessionStore.upsertAccount(it) }
+                if (summary.imported.isNotEmpty()) {
+                    repository.persistActiveSessionToLocalBundle()
+                }
+                Toast.makeText(
+                    context,
+                    "Importadas ${summary.imported.size} cuentas (${summary.skippedDuplicates} duplicadas omitidas, ${summary.androidAppsDetected} apps Android).",
+                    Toast.LENGTH_LONG
+                ).show()
+            }.onFailure {
+                Toast.makeText(context, it.message ?: "Error al importar CSV.", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -160,6 +211,9 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
             TopAppBar(
                 title = { Text("CifraClave", fontWeight = FontWeight.Bold) },
                 actions = {
+                    IconButton(onClick = { showSettingsSheet = true }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Ajustes y sincronización")
+                    }
                     if (isUnlocked) {
                         TextButton(onClick = { VaultSessionStore.lock() }) {
                             Text("Bloquear")
@@ -169,18 +223,34 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
             )
         },
         floatingActionButton = {
-            if (isUnlocked && (selectedTab == 0 || selectedTab == 1)) {
+            if (isUnlocked && selectedTab in listOf(0, 1, 3)) {
                 FloatingActionButton(
                     onClick = {
-                        if (selectedTab == 0) showAddAccountDialog = true
-                        else showAddPasskeyDialog = true
+                        when (selectedTab) {
+                            0 -> {
+                                editingAccount = null
+                                prefillPassword = ""
+                                prefillDomain = ""
+                                prefillAlgorithm = "PBKDF2-SHA256"
+                                showAccountEditor = true
+                            }
+                            1 -> showAddPasskeyDialog = true
+                            3 -> {
+                                editingTemplate = null
+                                showTemplateEditor = true
+                            }
+                        }
                     },
                     containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = Color.White
+                    contentColor = MaterialTheme.colorScheme.onPrimary
                 ) {
                     Icon(
                         Icons.Default.Add,
-                        contentDescription = if (selectedTab == 0) "Agregar contraseña" else "Crear Passkey"
+                        contentDescription = when (selectedTab) {
+                            0 -> "Agregar contraseña"
+                            1 -> "Crear Passkey"
+                            else -> "Crear plantilla"
+                        }
                     )
                 }
             }
@@ -192,19 +262,31 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
                         icon = { Icon(Icons.Default.Lock, contentDescription = null) },
-                        label = { Text("Bóveda") }
+                        label = { Text("Bóveda", maxLines = 1) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
                         icon = { Icon(Icons.Default.Fingerprint, contentDescription = null) },
-                        label = { Text("Passkeys") }
+                        label = { Text("Passkeys", maxLines = 1) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        label = { Text("Sistema") }
+                        icon = { Icon(Icons.Default.AutoFixHigh, contentDescription = null) },
+                        label = { Text("Generar", maxLines = 1) }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        icon = { Icon(Icons.Default.Bookmark, contentDescription = null) },
+                        label = { Text("Prefijos", maxLines = 1) }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 4,
+                        onClick = { selectedTab = 4 },
+                        icon = { Icon(Icons.Default.Shield, contentDescription = null) },
+                        label = { Text("Auditoría", maxLines = 1) }
                     )
                 }
             }
@@ -217,7 +299,7 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
                 passphrase = passphrase,
                 errorMsg = errorMsg,
                 onPassphraseChange = { passphrase = it },
-                onImportFile = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                onImportFile = { importSyncLauncher.launch(arrayOf("application/json", "*/*")) },
                 onUnlock = {
                     scope.launch {
                         runCatching {
@@ -226,65 +308,153 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
                             passphrase = ""
                             errorMsg = null
                         }.onFailure {
-                            errorMsg = it.message ?: "Frase de cifrado incorrecta."
+                            errorMsg = it.message ?: "Frase maestra incorrecta."
                         }
                     }
                 }
             )
         } else {
-            when (selectedTab) {
-                0 -> VaultTab(
-                    modifier = Modifier.padding(padding),
-                    accounts = accounts,
-                    searchQuery = searchQuery,
-                    onSearchChange = { searchQuery = it },
-                    onCopy = { label, text -> copyToClipboard(context, label, text) }
-                )
-                1 -> PasskeysTab(
-                    modifier = Modifier.padding(padding),
-                    passkeys = passkeys,
-                    onCopy = { label, text -> copyToClipboard(context, label, text) }
-                )
-                else -> SystemSettingsTab(
-                    modifier = Modifier.padding(padding),
-                    firebaseReady = repository.isFirebaseConfigured(),
-                    onImportFile = { importLauncher.launch(arrayOf("application/json", "*/*")) },
-                    onExportFile = { exportLauncher.launch("cifraclave-android.cifraclave-sync.json") },
-                    onOpenAutofillSettings = { openAndroidAutofillSettings(context) },
-                    onOpenCredentialSettings = { openAndroidCredentialSettings(context) }
-                )
+            Crossfade(
+                targetState = selectedTab,
+                animationSpec = tween(durationMillis = 220),
+                label = "main_tab_crossfade"
+            ) { tab ->
+                when (tab) {
+                    0 -> VaultScreen(
+                        modifier = Modifier.padding(padding),
+                        accounts = accounts,
+                        activeTemplatesCount = templates.size,
+                        onCopy = { label, text -> copyToClipboard(context, label, text) },
+                        onToggleFavorite = { id ->
+                            VaultSessionStore.toggleAccountFavorite(id)
+                            persistSafely()
+                        },
+                        onEditAccount = { acc ->
+                            editingAccount = acc
+                            showAccountEditor = true
+                        },
+                        onDeleteAccount = { id ->
+                            VaultSessionStore.deleteAccount(id)
+                            persistSafely("Contraseña eliminada.")
+                        },
+                        onImportCsv = { importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "*/*")) }
+                    )
+                    1 -> PasskeysScreen(
+                        modifier = Modifier.padding(padding),
+                        passkeys = passkeys,
+                        onCopy = { label, text -> copyToClipboard(context, label, text) },
+                        onToggleFavorite = { id ->
+                            VaultSessionStore.togglePasskeyFavorite(id)
+                            persistSafely()
+                        },
+                        onDeletePasskey = { id ->
+                            VaultSessionStore.deletePasskey(id)
+                            persistSafely("Passkey eliminada.")
+                        },
+                        onOpenAutofillSettings = { openAndroidAutofillSettings(context) },
+                        onOpenCredentialSettings = { openAndroidCredentialSettings(context) }
+                    )
+                    2 -> GeneratorScreen(
+                        modifier = Modifier.padding(padding),
+                        templates = templates,
+                        appliedTemplate = appliedTemplateForGenerator,
+                        onClearAppliedTemplate = { appliedTemplateForGenerator = null },
+                        onCopy = { label, text -> copyToClipboard(context, label, text) },
+                        onSaveToVault = { pwd, dom, alg ->
+                            editingAccount = null
+                            prefillPassword = pwd
+                            prefillDomain = dom
+                            prefillAlgorithm = alg
+                            showAccountEditor = true
+                        }
+                    )
+                    3 -> TemplatesScreen(
+                        modifier = Modifier.padding(padding),
+                        templates = templates,
+                        onSetDefault = { id ->
+                            VaultSessionStore.setDefaultTemplate(id)
+                            persistSafely("Plantilla predeterminada actualizada.")
+                        },
+                        onEditTemplate = { tpl ->
+                            editingTemplate = tpl
+                            showTemplateEditor = true
+                        },
+                        onDeleteTemplate = { id ->
+                            VaultSessionStore.deleteTemplate(id)
+                            persistSafely("Plantilla eliminada.")
+                        },
+                        onApplyToGenerator = { tpl ->
+                            appliedTemplateForGenerator = tpl
+                            selectedTab = 2
+                        }
+                    )
+                    else -> AuditScreen(
+                        modifier = Modifier.padding(padding),
+                        accounts = accounts,
+                        onRepairHashes = {
+                            val sealed = VaultSessionStore.accounts.value.map {
+                                PasswordGeneratorEngine.sealAccountHash(it)
+                            }
+                            VaultSessionStore.replaceAccounts(sealed)
+                            persistSafely("Hashes criptográficos verificados y sellados.")
+                        },
+                        onEditAccount = { acc ->
+                            editingAccount = acc
+                            showAccountEditor = true
+                        }
+                    )
+                }
             }
         }
     }
 
-    if (showAddAccountDialog) {
-        AddAccountDialog(
-            onDismiss = { showAddAccountDialog = false },
-            onSave = { serviceName, domainInput, username, password ->
+    if (showSettingsSheet) {
+        SyncSettingsSheet(
+            themeMode = themeMode,
+            firebaseReady = repository.isFirebaseConfigured(),
+            firebaseEmail = repository.currentFirebaseEmail(),
+            onThemeModeChange = onThemeModeChange,
+            onImportSyncJson = {
+                showSettingsSheet = false
+                importSyncLauncher.launch(arrayOf("application/json", "*/*"))
+            },
+            onExportSyncJson = {
+                showSettingsSheet = false
+                exportSyncLauncher.launch("cifraclave-android.cifraclave-sync.json")
+            },
+            onImportGoogleCsv = {
+                showSettingsSheet = false
+                importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "*/*"))
+            },
+            onSyncFirebase = {
                 scope.launch {
                     runCatching {
-                        val normalizedDomain = DomainMatcher.normalizeHost(domainInput).ifBlank {
-                            serviceName.lowercase().replace(" ", "") + ".com"
-                        }
-                        val record = AccountRecord(
-                            id = "acc-${UUID.randomUUID()}",
-                            serviceName = serviceName.trim().ifBlank { normalizedDomain },
-                            serviceUrl = "https://$normalizedDomain",
-                            domain = normalizedDomain,
-                            username = username.trim(),
-                            category = "other",
-                            password = password,
-                            hashAlgorithm = "AES-256-GCM",
-                            prefixLabel = "Android"
-                        )
-                        VaultSessionStore.upsertAccount(record)
-                        repository.persistActiveSessionToLocalBundle()
-                        showAddAccountDialog = false
-                        Toast.makeText(context, "Contraseña guardada y cifrada.", Toast.LENGTH_SHORT).show()
+                        val activePass = VaultSessionStore.currentPassphrase() ?: passphrase
+                        repository.syncFromFirebase(activePass)
+                        Toast.makeText(context, "Sincronización con Firebase completada.", Toast.LENGTH_LONG).show()
+                        showSettingsSheet = false
                     }.onFailure {
-                        Toast.makeText(context, it.message ?: "No se pudo guardar.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, it.message ?: "No se pudo sincronizar con Firebase.", Toast.LENGTH_LONG).show()
                     }
                 }
+            },
+            onOpenAutofillSettings = { openAndroidAutofillSettings(context) },
+            onOpenCredentialSettings = { openAndroidCredentialSettings(context) },
+            onDismiss = { showSettingsSheet = false }
+        )
+    }
+
+    if (showAccountEditor) {
+        AccountEditorDialog(
+            initial = editingAccount,
+            prefillPassword = prefillPassword,
+            prefillDomain = prefillDomain,
+            prefillAlgorithm = prefillAlgorithm,
+            onDismiss = { showAccountEditor = false },
+            onSave = { record ->
+                VaultSessionStore.upsertAccount(record)
+                showAccountEditor = false
+                persistSafely("Contraseña guardada y cifrada.")
             }
         )
     }
@@ -315,6 +485,18 @@ fun CifraClaveNativeApp(repository: VaultRepository) {
             }
         )
     }
+
+    if (showTemplateEditor) {
+        TemplateEditorDialog(
+            initial = editingTemplate,
+            onDismiss = { showTemplateEditor = false },
+            onSave = { tpl ->
+                VaultSessionStore.upsertTemplate(tpl)
+                showTemplateEditor = false
+                persistSafely("Plantilla guardada.")
+            }
+        )
+    }
 }
 
 @Composable
@@ -328,7 +510,9 @@ private fun UnlockScreen(
     onUnlock: () -> Unit
 ) {
     Column(
-        modifier = modifier.fillMaxSize().padding(20.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
@@ -338,18 +522,18 @@ private fun UnlockScreen(
         )
         Text(
             text = if (hasBundle) {
-                "Ingresa tu frase de cifrado para activar el autorrelleno nativo de contraseñas y el guardado de Passkeys de otras cuentas."
+                "Ingresa tu frase maestra para descifrar tus contraseñas en memoria RAM y activar el autorrelleno y Passkeys."
             } else {
-                "Importa tu archivo .cifraclave-sync.json desde PC/Web o define una frase maestra (mín. 6 caracteres) para crear tu bóveda local cifrada."
+                "Importa tu archivo .cifraclave-sync.json desde Web/PC o define una frase maestra (mín. 6 caracteres) para crear tu bóveda local cifrada AES-256-GCM."
             },
             style = MaterialTheme.typography.bodyMedium,
-            color = Color(0xFF475569)
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         OutlinedTextField(
             value = passphrase,
             onValueChange = onPassphraseChange,
-            label = { Text(if (hasBundle) "Frase de cifrado" else "Nueva frase maestra (mín. 6 caracteres)") },
+            label = { Text(if (hasBundle) "Frase maestra" else "Nueva frase maestra (mín. 6 caracteres)") },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
@@ -372,309 +556,12 @@ private fun UnlockScreen(
         }
 
         if (!errorMsg.isNullOrBlank()) {
-            Text(text = errorMsg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = errorMsg,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
-    }
-}
-
-@Composable
-private fun VaultTab(
-    modifier: Modifier,
-    accounts: List<AccountRecord>,
-    searchQuery: String,
-    onSearchChange: (String) -> Unit,
-    onCopy: (String, String) -> Unit
-) {
-    val filtered = remember(accounts, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isBlank()) accounts
-        else accounts.filter {
-            it.serviceName.lowercase().contains(q) ||
-                it.domain.lowercase().contains(q) ||
-                it.username.lowercase().contains(q)
-        }
-    }
-
-    Column(modifier = modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchChange,
-            placeholder = { Text("Buscar cuenta, dominio o usuario...") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)
-        )
-        if (filtered.isEmpty()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                modifier = Modifier.fillMaxWidth().padding(16.dp)
-            ) {
-                Text(
-                    text = "Aún no hay contraseñas aquí. Pulsa + para agregar una o inicia sesión en cualquier app para guardarla automáticamente.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF475569),
-                    modifier = Modifier.padding(16.dp)
-                )
-            }
-        } else {
-            LazyColumn(
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(filtered, key = { it.id }) { acc ->
-                    var reveal by remember(acc.id) { mutableStateOf(false) }
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(acc.serviceName, fontWeight = FontWeight.SemiBold)
-                                    Text(acc.username, style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
-                                }
-                                Row {
-                                    IconButton(onClick = { reveal = !reveal }) {
-                                        Icon(
-                                            if (reveal) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                            contentDescription = "Mostrar contraseña"
-                                        )
-                                    }
-                                    IconButton(onClick = { onCopy("Contraseña", acc.password) }) {
-                                        Icon(Icons.Default.ContentCopy, contentDescription = "Copiar contraseña")
-                                    }
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = if (reveal) acc.password else "••••••••••••••••",
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PasskeysTab(
-    modifier: Modifier,
-    passkeys: List<PasskeyRecord>,
-    onCopy: (String, String) -> Unit
-) {
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFEFF6FF)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "Passkeys de otras cuentas (Chrome, Google, GitHub, apps): al activar CifraClave en Ajustes → Proveedor de Passkeys (Android 14+), Android ofrecerá guardarlas y firmarlas aquí automáticamente.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF1E3A8A),
-                    modifier = Modifier.padding(14.dp)
-                )
-            }
-        }
-        items(passkeys, key = { it.id }) { pk ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(pk.rpName.ifBlank { pk.rpId }, fontWeight = FontWeight.SemiBold)
-                        Text("${pk.username} · ${pk.rpId}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
-                        Text(
-                            "ES256 (P-256) · ${pk.signCount} firmas",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF059669)
-                        )
-                    }
-                    IconButton(onClick = { onCopy("Credential ID", pk.credentialId) }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copiar ID")
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AddAccountDialog(
-    onDismiss: () -> Unit,
-    onSave: (serviceName: String, domain: String, username: String, password: String) -> Unit
-) {
-    var serviceName by remember { mutableStateOf("") }
-    var domain by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Nueva contraseña") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = serviceName,
-                    onValueChange = { serviceName = it },
-                    label = { Text("Servicio (ej. GitHub)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = domain,
-                    onValueChange = { domain = it },
-                    label = { Text("Dominio (ej. github.com)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Usuario o correo") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Contraseña") },
-                    singleLine = true,
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = "Mostrar contraseña"
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = username.isNotBlank() && password.isNotBlank(),
-                onClick = { onSave(serviceName, domain, username, password) }
-            ) {
-                Text("Guardar")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancelar")
-            }
-        }
-    )
-}
-
-@Composable
-private fun AddPasskeyDialog(
-    onDismiss: () -> Unit,
-    onCreate: (serviceName: String, rpId: String, username: String) -> Unit
-) {
-    var serviceName by remember { mutableStateOf("") }
-    var rpId by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Nueva Passkey (ES256)") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = serviceName,
-                    onValueChange = { serviceName = it },
-                    label = { Text("Servicio (ej. Google, GitHub)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = rpId,
-                    onValueChange = { rpId = it },
-                    label = { Text("Dominio RP ID (ej. github.com)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Cuenta / usuario") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = rpId.isNotBlank() && username.isNotBlank(),
-                onClick = { onCreate(serviceName, rpId, username) }
-            ) {
-                Text("Crear y cifrar")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancelar")
-            }
-        }
-    )
-}
-
-@Composable
-private fun SystemSettingsTab(
-    modifier: Modifier,
-    firebaseReady: Boolean,
-    onImportFile: () -> Unit,
-    onExportFile: () -> Unit,
-    onOpenAutofillSettings: () -> Unit,
-    onOpenCredentialSettings: () -> Unit
-) {
-    Column(
-        modifier = modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text("Servicios nativos de Android", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Button(onClick = onOpenAutofillSettings, modifier = Modifier.fillMaxWidth()) {
-            Text("Activar Autorrelleno en Ajustes de Android")
-        }
-        Button(onClick = onOpenCredentialSettings, modifier = Modifier.fillMaxWidth()) {
-            Text("Activar Proveedor de Passkeys (Android 14+)")
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text("Sincronización cifrada (Web ↔ PC ↔ Android)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        OutlinedButton(onClick = onImportFile, modifier = Modifier.fillMaxWidth()) {
-            Text("Importar .cifraclave-sync.json")
-        }
-        OutlinedButton(onClick = onExportFile, modifier = Modifier.fillMaxWidth()) {
-            Text("Exportar cambios cifrados (.json)")
-        }
-        Text(
-            text = if (firebaseReady) {
-                "Firebase configurado: listo para sincronizar con ${BuildConfig.FIREBASE_PROJECT_ID}."
-            } else {
-                "Modo local cifrado activo. Para sincronizar en tiempo real con Firebase, añade app/google-services.json y recompila."
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFF64748B)
-        )
     }
 }
 

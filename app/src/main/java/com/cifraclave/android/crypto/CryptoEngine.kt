@@ -37,6 +37,37 @@ object CryptoEngine {
         return MessageDigest.getInstance("SHA-256").digest(input)
     }
 
+    fun sha512(input: ByteArray): ByteArray {
+        return MessageDigest.getInstance("SHA-512").digest(input)
+    }
+
+    fun pbkdf2Sha256(
+        secret: String,
+        salt: String,
+        iterations: Int = PBKDF2_ITERATIONS,
+        lengthBytes: Int = 32
+    ): ByteArray {
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val spec = PBEKeySpec(
+            secret.toCharArray(),
+            salt.toByteArray(Charsets.UTF_8),
+            iterations,
+            lengthBytes * 8
+        )
+        return factory.generateSecret(spec).encoded
+    }
+
+    fun bytesToHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
+
+    /**
+     * Salted password integrity hash compatible with Audit screen.
+     */
+    fun computeSaltedPasswordHash(password: String, hashSalt: String): String {
+        val raw = sha256("$hashSalt:$password".toByteArray(Charsets.UTF_8))
+        return bytesToHex(raw)
+    }
+
     fun bytesToBase64(bytes: ByteArray): String =
         Base64.encodeToString(bytes, Base64.NO_WRAP)
 
