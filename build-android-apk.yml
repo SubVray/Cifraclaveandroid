@@ -1,0 +1,67 @@
+name: Compilar APK de CifraClave (Gratis)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Generar APK instalable para Android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configurar Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Restaurar google-services.json opcional (desde Secret privado)
+        env:
+          GS_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$GS_B64" ]; then
+            printf '%s' "$GS_B64" | base64 -d > app/google-services.json
+          fi
+
+      - name: Compilar APK instalable
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Preparar APK descargable
+        run: |
+          mkdir -p release-apk
+          cp app/build/outputs/apk/debug/app-debug.apk "release-apk/CifraClave-v1.0.0.apk"
+
+      - name: Subir APK a GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CifraClave-Android-APK
+          path: release-apk/*.apk
+          retention-days: 30
+
+      - name: Publicar descarga directa en GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK_FILE="$(ls release-apk/*.apk | head -n 1)"
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk "$APK_FILE" --clobber
+          else
+            gh release create latest-apk "$APK_FILE" \
+              --title "CifraClave Android v1.0.0 (APK listo para instalar)" \
+              --notes "APK compilado automáticamente gratis con GitHub Actions. Descárgalo desde tu teléfono Android e instálalo habilitando 'Instalar apps desconocidas'."
+          fi

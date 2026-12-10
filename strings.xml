@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CifraClave</string>
+    <string name="autofill_service_label">CifraClave Autorrelleno</string>
+    <string name="credential_provider_label">CifraClave Passkeys y Claves</string>
+    <string name="credential_provider_subtitle">Contraseñas cifradas y Passkeys FIDO2 (ES256)</string>
+</resources>

@@ -1,0 +1,16 @@
+# Archivos compilados y caché de Gradle / Android Studio
+*.iml
+.gradle/
+.idea/
+local.properties
+build/
+app/build/
+release-apk/
+captures/
+.cxx/
+
+# Seguridad: nunca subir claves, bóvedas cifradas ni configuraciones privadas
+*.jks
+*.keystore
+*.cifraclave-sync.json
+app/google-services.json
